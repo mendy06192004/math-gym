@@ -322,7 +322,7 @@ function runSession(ss) {
     var qw = $('#qw');
     var ref = '';
     if (it.redo) {
-      ref = '<div class="note">老師的提醒：' + (it.redo.note ? esc(it.redo.note) : '這題請再寫一次') + '</div>';
+      ref = '<div class="note">老師的提醒：' + (it.redo.note ? tex(it.redo.note) : '這題請再寫一次') + '</div>';
     }
     comp = null;
     comp = mountQuestion(qw, it.q, { onReady: updateBar, refHtml: it.redo && it.q.type === 'hand' ? stackHtml(it.q, it.redo.image, it.redo.mark) : '' });
@@ -360,7 +360,7 @@ function runSession(ss) {
       comp.mark(false);
       fb.className = 'feedback bad';
       fb.innerHTML = '<span class="msg">再想想看</span><button class="btn big" id="hint">看提示</button><button class="btn primary big" id="again">再試一次</button>';
-      $('#hint').onclick = function () { $('#hint').remove(); fb.insertAdjacentHTML('afterbegin', '<div class="hintbox">提示：' + esc(it.q.hint || '回到上一步，一步一步慢慢算。') + '</div>'); };
+      $('#hint').onclick = function () { $('#hint').remove(); fb.insertAdjacentHTML('afterbegin', '<div class="hintbox">提示：' + tex(it.q.hint || '回到上一步，一步一步慢慢算。') + '</div>'); };
       $('#again').onclick = function () { fb.dataset.state = ''; comp.retry(); comp.lock(false); updateBar(); };
       return;
     } else {
@@ -375,7 +375,7 @@ function runSession(ss) {
       '<div class="prompt">' + tex(it.q.prompt) + '</div>' +
       (it.q.type === 'hand' ? '<div style="max-width:720px">' + stackHtml(it.q, it.redo.image, it.redo.mark) + '</div>'
         : '<p>你上次的答案：' + answerHtml(it.q.type, it.redo.answer) + '</p>') +
-      '<div class="note">' + (it.redo.note ? '老師的話：' + esc(it.redo.note) : '老師用紅筆圈出要注意的地方，看清楚再重寫。') + '</div>' +
+      '<div class="note">' + (it.redo.note ? '老師的話：' + tex(it.redo.note) : '老師用紅筆圈出要注意的地方，看清楚再重寫。') + '</div>' +
       '</div><div class="feedback"><span class="msg"></span><button class="btn primary big" id="ok">我知道了，重寫</button></div>';
     bindQuit();
     $('#ok').onclick = function () { it.redoSeen = true; show(); };
@@ -1338,7 +1338,7 @@ function itemCard(a, need) {
     '<div class="row"><span class="badge ' + (a.correct ? 'green' : 'red') + '">系統判' + (a.correct ? '對' : '錯') + '</span>' +
     (a.verdict ? '<span class="badge ' + (a.verdict === 'ok' ? 'green' : 'red') + '">老師判' + (a.verdict === 'ok' ? '對' : '錯・要重寫') + '</span>' : '') +
     (a.verdict === 'redo' && a.resolved ? '<span class="badge gray">學生已重寫</span>' : '') + '</div>' +
-    (a.note ? '<div class="muted small">老師的話：' + esc(a.note) + '</div>' : '') +
+    (a.note ? '<div class="muted small">老師的話：' + tex(a.note) + '</div>' : '') +
     '<div class="row"><button class="btn sm' + (a.verdict === 'ok' ? ' sel' : '') + '" data-id="' + a.id + '" data-v="ok">判對</button><button class="btn sm' + (a.verdict === 'redo' ? ' sel' : '') + '" data-id="' + a.id + '" data-v="redo">判錯・要重寫</button>' +
     (a.qtype === 'hand' ? '<button class="btn sm" data-ann="' + a.id + '">紅筆批改</button>' : '') + '</div></div>';
   return h;
