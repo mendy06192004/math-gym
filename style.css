@@ -186,3 +186,6 @@ table.tbl{width:100%;border-collapse:collapse}
 .pinkeys{max-width:420px;margin:0 auto}
 .seat{width:90px!important;min-width:90px!important;flex:none!important}
 .pinin{width:110px!important;min-width:110px!important;flex:none!important;letter-spacing:4px}
+.lvset{display:inline-flex;gap:6px;padding-left:8px;border-left:2px solid var(--line)}
+.chip.lv1,.lvsel.lv1{color:#9fe8cb}.chip.lv2,.lvsel.lv2{color:#f2c46b}.chip.lv3,.lvsel.lv3{color:#ff9a86}
+.lvsel{width:auto!important;min-height:40px!important;font-size:16px!important;padding:4px 10px!important}

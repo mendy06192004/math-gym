@@ -6,6 +6,18 @@ var $ = function (s, r) { return (r || document).querySelector(s); };
 var $$ = function (s, r) { return Array.prototype.slice.call((r || document).querySelectorAll(s)); };
 var app = $('#app');
 var TYPE_NAME = { drag: '積木', mc: '選擇', hand: '手寫' };
+var LV_NAME = ['', '基礎', '標準', '挑戰'];
+var ALL_LV = [1, 2, 3];
+function levelOf(q) { return +q.level || 2; }
+function groupOf(q) { return q.group || ('t-' + q.type); }
+// 由易到難；同一類題目排在一起；其他照題庫原本順序
+function orderQs(qs, all) {
+  var base = all || qs, gi = {}, qi = {};
+  base.forEach(function (q, i) { qi[q.id] = i; var k = levelOf(q) + '|' + groupOf(q); if (!(k in gi)) gi[k] = i; });
+  return qs.slice().sort(function (a, b) {
+    return levelOf(a) - levelOf(b) || gi[levelOf(a) + '|' + groupOf(a)] - gi[levelOf(b) + '|' + groupOf(b)] || qi[a.id] - qi[b.id];
+  });
+}
 var ALL_TYPES = ['drag', 'mc', 'hand'];
 var S = { token: lsGet('mg_token') || '', name: lsGet('mg_name') || '', pw: ssGet('mg_pw') || '', T: null, tab: 'courses', imgCache: {}, gf: { only: false, unit: 'all', name: 'all', mode: 'all' }, dataUnit: '' };
 
@@ -277,7 +289,8 @@ async function startUnit(unitId, mode) {
   bindStuTop();
   var d;
   try { d = await api('unit', { name: S.name, unitId: unitId }); } catch (e) { errBox(e); if (/重新登入/.test(e.message)) { logout(); return viewPick(); } return viewStudentHome(); }
-  var qs = d.questions.filter(function (q) { return d.types.indexOf(q.type) >= 0; });
+  var lvs = d.levels || ALL_LV;
+  var qs = orderQs(d.questions.filter(function (q) { return d.types.indexOf(q.type) >= 0 && lvs.indexOf(levelOf(q)) >= 0; }), d.questions);
   if (!qs.length) { toast('這一課沒有你要做的題目'); return viewStudentHome(); }
   var items = [];
   if (mode === 'practice') {
@@ -288,10 +301,19 @@ async function startUnit(unitId, mode) {
     if (!rest.length && !items.length) rest = qs;
     rest.forEach(function (q) { items.push({ q: q }); });
   } else {
-    var groups = ALL_TYPES.map(function (t) { return shuffle(qs.filter(function (q) { return q.type === t; })); });
-    var pick = [];
-    while (pick.length < Math.min(10, qs.length)) groups.forEach(function (g) { if (g.length && pick.length < 10) pick.push(g.shift()); });
-    items = shuffle(pick).map(function (q) { return { q: q }; });
+    // 每個難度輪流抽，同一難度裡三種題型輪流，最後由易到難、同類放一起
+    var pools = lvs.slice().sort().map(function (L) {
+      return ALL_TYPES.map(function (t) { return shuffle(qs.filter(function (q) { return levelOf(q) === L && q.type === t; })); });
+    });
+    var pick = [], ti = 0, guard = 0;
+    while (pick.length < Math.min(10, qs.length) && guard++ < 200) {
+      pools.forEach(function (byType) {
+        if (pick.length >= 10) return;
+        for (var k = 0; k < 3; k++) { var pool = byType[(ti + k) % 3]; if (pool.length) { pick.push(pool.shift()); break; } }
+      });
+      ti++;
+    }
+    items = orderQs(pick, d.questions).map(function (q) { return { q: q }; });
   }
   runSession({ mode: mode, unit: d.unit, items: items, sessionId: mode === 'quiz' ? uid('s') : '' });
 }
@@ -635,6 +657,7 @@ async function teacherStart() {
 function setT(d) {
   d.loadedAt = nowTime();
   d.units.forEach(function (u) { u.questions = u.questions || []; });
+  d.students.forEach(function (s) { if (!s.levels || !s.levels.length) s.levels = ALL_LV.slice(); });
   S.T = d;
 }
 async function reloadT(msg) {
@@ -649,12 +672,37 @@ function unitsIn(g) { return S.T.units.filter(function (u) { return u.grade === 
 function unitById(id) { return S.T.units.filter(function (u) { return u.id === id; })[0]; }
 function qById(u, qid) { return u ? u.questions.filter(function (q) { return q.id === qid; })[0] : null; }
 function studentTypes(name) { var s = S.T.students.filter(function (x) { return x.name === name; })[0]; return s ? s.types : ALL_TYPES; }
+function studentLevels(name) { var s = S.T.students.filter(function (x) { return x.name === name; })[0]; return s && s.levels && s.levels.length ? s.levels : ALL_LV; }
+function qLookup() {
+  if (S.T._qmap) return S.T._qmap;
+  var m = {}; S.T.units.forEach(function (u) { u.questions.forEach(function (q) { m[u.id + '|' + q.id] = q; }); });
+  return (S.T._qmap = m);
+}
+// 升級建議：學生目前最高難度的最近 10 次作答（至少 8 次），正確率八成以上
+function levelSuggest(name) {
+  var lv = studentLevels(name), top = Math.max.apply(null, lv);
+  if (top >= 3) return null;
+  var qm = qLookup();
+  var atts = S.T.attempts.filter(function (a) { var q = qm[a.unitId + '|' + a.qid]; return a.name === name && validAttempt(a) && q && levelOf(q) === top; })
+    .sort(function (a, b) { return b.ts - a.ts; }).slice(0, 10);
+  if (atts.length < 8) return null;
+  var rate = atts.filter(effective).length / atts.length;
+  return rate >= 0.8 ? { from: top, to: top + 1, rate: Math.round(rate * 100), n: atts.length } : null;
+}
+function levelRates(name, u) {
+  var qm = qLookup();
+  return ALL_LV.map(function (L) {
+    var atts = S.T.attempts.filter(function (a) { var q = qm[a.unitId + '|' + a.qid]; return a.name === name && a.unitId === u.id && validAttempt(a) && q && levelOf(q) === L; });
+    return atts.length ? Math.round(atts.filter(effective).length / atts.length * 100) + '%' : '—';
+  });
+}
 function effective(a) { return a.verdict === 'ok' ? true : a.verdict === 'redo' ? false : a.correct; }
 function sessionOf(id) { return S.T.sessions.filter(function (s) { return s.id === id; })[0]; }
 function validAttempt(a) { return a.mode !== 'quiz' || !!sessionOf(a.sessionId); }
 function stuUnit(name, u) {
   var types = studentTypes(name);
-  var qs = u.questions.filter(function (q) { return types.indexOf(q.type) >= 0; });
+  var lvs = studentLevels(name);
+  var qs = u.questions.filter(function (q) { return types.indexOf(q.type) >= 0 && lvs.indexOf(levelOf(q)) >= 0; });
   var atts = S.T.attempts.filter(function (a) { return a.name === name && a.unitId === u.id && validAttempt(a); });
   var ret = {}; atts.forEach(function (a) { if (a.verdict === 'redo' && !a.resolved) ret[a.qid] = 1; });
   var done = {}; atts.forEach(function (a) { if (effective(a) && !ret[a.qid]) done[a.qid] = 1; });
@@ -670,7 +718,8 @@ function stuUnit(name, u) {
 }
 
 function renderTeacher() {
-  var newCount = S.T.students.filter(function (s) { return s.isNew; }).length;
+  S.T._qmap = null;
+  var newCount = S.T.students.filter(function (s) { return s.isNew || levelSuggest(s.name); }).length;
   var tabs = [['courses', '課程'], ['data', '學習數據'], ['grade', '批改'], ['settings', '設定']];
   var pend = S.T.attempts.filter(function (a) { return a.qtype === 'hand' && !a.verdict && validAttempt(a); }).length + S.T.sessions.filter(function (s) { return s.status !== 'graded'; }).length;
   app.innerHTML = '<div class="topbar"><div class="in"><span class="brand">老師後台</span>' +
@@ -714,11 +763,17 @@ function renumber(g) { var us = unitsIn(g); us.forEach(function (u, i) { u.order
 function pageCourses(page) {
   var url = studentUrl();
   var missing = (window.DEFAULT_BANK || []).filter(function (d) { return !unitById(d.id); });
+  var outdated = (window.DEFAULT_BANK || []).filter(function (d) {
+    var u = unitById(d.id); if (!u || u.source !== 'default') return false;
+    var have = {}; u.questions.forEach(function (q) { have[q.id] = q; });
+    return d.questions.some(function (q) { return !have[q.id] && +q.id.slice(-2) > 15; }) || u.questions.some(function (q) { return !q.level; });
+  });
   var html = '<div class="card urlbox" style="margin-bottom:28px"><div style="flex:1;min-width:0"><div class="muted">給學生的網址（所有課程都從這裡進入）</div><div class="u">' + esc(url) + '</div>' +
     '<div class="row"><button class="btn primary" id="copy">複製網址</button><button class="btn" id="bigqr">放大 QR Code</button></div></div>' +
     '<div class="qr">' + qrSvg(url, 4) + '</div></div>' +
     '<div class="page-h"><h1>課程與題庫</h1>' +
     (missing.length ? '<button class="btn" id="seed">補回預設單元（' + missing.length + '）</button>' : '') +
+    (outdated.length ? '<button class="btn primary" id="upbank">更新預設題庫（' + outdated.length + ' 個單元）</button>' : '') +
     '<button class="btn" id="cimp">匯入題庫檔</button><button class="btn" id="cexp">匯出全部題庫</button>' +
     '<button class="btn" id="grades">管理年級</button><button class="btn primary" id="newu">＋ 新增單元</button></div>' +
     '<p class="muted">打勾「學生看得到」的單元才會出現在學生的選課頁。用 ↑ ↓ 調整順序，用選單換年級。</p>';
@@ -742,6 +797,29 @@ function pageCourses(page) {
   $('#bigqr').onclick = function () { modal('<div style="background:#fff;border-radius:16px;padding:20px">' + qrSvg(url, 10) + '</div><p style="text-align:center;font-size:22px;word-break:break-all">' + esc(url) + '</p>', { wide: false }); };
   $('#newu').onclick = function () { S.editing = { unit: { id: uid('c'), grade: gs[0] || '七上', title: '', visible: false, source: 'custom', modified: false, order: 999 }, questions: [], isNew: true }; renderTeacher(); };
   $('#grades').onclick = manageGrades;
+  if ($('#upbank')) $('#upbank').onclick = async function () {
+    var mod = outdated.filter(function (d) { return unitById(d.id).modified; }).length;
+    if (!(await confirmBox('把 ' + outdated.length + ' 個預設單元更新到新版：每題加上難度，並補題到每個難度至少 10 題。' + (mod ? '其中 ' + mod + ' 個單元您改過，您改的題目會保留，只會補上新題目和難度。' : '') + '學生的作答紀錄不受影響。', '更新', '取消'))) return;
+    var btn = this; btn.disabled = true;
+    try {
+      for (var i = 0; i < outdated.length; i++) {
+        btn.textContent = '更新中 ' + (i + 1) + '/' + outdated.length + '…';
+        var d = outdated[i], u = unitById(d.id), byId = {};
+        d.questions.forEach(function (q) { byId[q.id] = q; });
+        var qs;
+        if (!u.modified) qs = clone(d.questions);
+        else {
+          var have = {};
+          qs = u.questions.map(function (q) { have[q.id] = 1; q = clone(q); if (!q.level) { q.level = byId[q.id] ? byId[q.id].level : AutoGen.estimateLevel(q); if (byId[q.id] && !q.group) q.group = byId[q.id].group; } return q; });
+          d.questions.forEach(function (q) { if (!have[q.id] && +q.id.slice(-2) > 15) qs.push(clone(q)); });
+        }
+        var meta = { id: u.id, grade: u.grade, title: u.title, order: u.order, visible: u.visible, source: 'default', modified: !!u.modified };
+        await api('tSaveUnit', { unit: meta, questions: qs });
+        u.questions = qs;
+      }
+      S.T._qmap = null; renderTeacher(); toast('預設題庫已更新');
+    } catch (e) { errBox(e); btn.disabled = false; btn.textContent = '更新預設題庫'; }
+  };
   $('#cexp').onclick = function () {
     var d = new Date();
     toast('準備檔案中…');
@@ -828,7 +906,7 @@ function manageGrades() {
 
 
 /* ---------- 題庫匯入匯出 ---------- */
-var XL_HEAD = ['題型', '題目', '步驟或選項', '答案', '干擾積木', '提示', '不計順序'];
+var XL_HEAD = ['題型', '難度', '題目', '步驟或選項', '答案', '干擾積木', '提示', '不計順序', '類組'];
 var TYPE_ZH = { drag: '積木', mc: '選擇', hand: '手寫' };
 function loadScript(src) { return new Promise(function (res, rej) { var sc = document.createElement('script'); sc.src = src; sc.onload = res; sc.onerror = rej; document.head.appendChild(sc); }); }
 function loadXLSX() {
@@ -839,7 +917,7 @@ function loadXLSX() {
 }
 function splitCell(v) { return String(v == null ? '' : v).split(/\r?\n|；/).map(function (x) { return x.trim(); }).filter(String); }
 function qToRow(q) {
-  var r = { '題型': TYPE_ZH[q.type], '題目': q.prompt, '步驟或選項': '', '答案': '', '干擾積木': '', '提示': q.hint || '', '不計順序': '' };
+  var r = { '題型': TYPE_ZH[q.type], '難度': LV_NAME[levelOf(q)], '類組': q.group || '', '題目': q.prompt, '步驟或選項': '', '答案': '', '干擾積木': '', '提示': q.hint || '', '不計順序': '' };
   if (q.type === 'drag') { r['步驟或選項'] = q.steps.join('\n'); r['干擾積木'] = (q.extras || []).join('\n'); r['答案'] = '（寫在步驟的 {{ }} 裡）'; }
   if (q.type === 'mc') { r['步驟或選項'] = q.options.join('\n'); r['答案'] = 'ABCD'[q.answer]; }
   if (q.type === 'hand') { r['答案'] = q.answer; r['不計順序'] = q.unordered ? '是' : ''; }
@@ -854,7 +932,8 @@ function rowsToQs(rows) {
     var type = { '積木': 'drag', '選擇': 'mc', '手寫': 'hand', drag: 'drag', mc: 'mc', hand: 'hand' }[t];
     if (!type) return errs.push(line + '：題型要填「積木」「選擇」或「手寫」');
     if (!prompt) return errs.push(line + '：題目是空的');
-    var q = { id: uid('q'), type: type, prompt: prompt, hint: String(r['提示'] || '').trim(), image: null };
+    var q = { id: uid('q'), type: type, prompt: prompt, hint: String(r['提示'] || '').trim(), image: null, group: String(r['類組'] || '').trim() };
+    var lvTxt = String(r['難度'] || '').trim(), lv = { '基礎': 1, '標準': 2, '挑戰': 3, '1': 1, '2': 2, '3': 3 }[lvTxt];
     var body = splitCell(r['步驟或選項']), ans = String(r['答案'] == null ? '' : r['答案']).trim();
     if (type === 'drag') {
       q.steps = body; q.extras = splitCell(r['干擾積木']);
@@ -871,6 +950,8 @@ function rowsToQs(rows) {
       if (!ans) return errs.push(line + '：手寫題要填答案');
       q.answer = ans; q.unordered = /是|y|v|1|true|ｖ/i.test(String(r['不計順序'] || ''));
     }
+    q.level = lv || AutoGen.estimateLevel(q);
+    if (!q.group) delete q.group;
     qs.push(q);
   });
   return { qs: qs, errs: errs };
@@ -880,7 +961,7 @@ function safeName(s) { return String(s || '題目').replace(/[\\/:*?"<>|]/g, '_'
 async function exportExcel(title, qs) {
   await loadXLSX();
   var ws = XLSX.utils.json_to_sheet(qs.map(qToRow), { header: XL_HEAD });
-  ws['!cols'] = [{ wch: 6 }, { wch: 40 }, { wch: 46 }, { wch: 16 }, { wch: 16 }, { wch: 30 }, { wch: 8 }];
+  ws['!cols'] = [{ wch: 6 }, { wch: 6 }, { wch: 40 }, { wch: 46 }, { wch: 16 }, { wch: 16 }, { wch: 30 }, { wch: 8 }, { wch: 10 }];
   var wb = XLSX.utils.book_new();
   XLSX.utils.book_append_sheet(wb, ws, '題目');
   XLSX.utils.book_append_sheet(wb, helpSheet(), '說明');
@@ -890,12 +971,14 @@ function helpSheet() {
   var rows = [['數學健身房 出題範本說明'], [''],
     ['欄位', '怎麼填'],
     ['題型', '填「積木」「選擇」或「手寫」'],
+    ['難度', '填「基礎」「標準」或「挑戰」。不填的話，系統會依題目自動判斷。'],
     ['題目', '數學式放在兩個 $ 中間，例如：解 $3x+5=11$'],
     ['步驟或選項', '積木題：一行一個步驟（儲存格內換行按 Alt+Enter），或用全形「；」分開。整行都當數學式，{{6}} 代表一個空格、正確答案是 6，{{^2}} 是次方位置的空格。選擇題：4 個選項，一行一個。'],
     ['答案', '選擇題填 A／B／C／D。手寫題填最後答案：分數 3/4、根號 2√3、次方 x^2、圓周率 6π、兩個答案用逗號 2,5、可接受的不同寫法用 | 隔開。積木題不用填。'],
     ['干擾積木', '積木題才需要：錯誤的積木，一行一個。'],
     ['提示', '練習答錯時學生可以看的提示，可以不填。'],
     ['不計順序', '手寫題有兩個以上答案、順序不重要時填「是」。'],
+    ['類組', '可以不填。同一種風格、只是數字不同的題目填一樣的文字（例如 A1），學生練習時會排在一起。'],
     [''], ['常用數學寫法', ''],
     ['分數', '\\frac{1}{2}'], ['次方', 'x^{2}'], ['根號', '\\sqrt{2}'], ['乘、除', '\\times　\\div'], ['正負、圓周率', '\\pm　\\pi'], ['大於等於、小於等於', '\\geq　\\leq'], ['數學式中的中文', '\\text{兩式相加}'],
     [''], ['圖片', '圖片請匯入後在網站的編輯頁上傳。']];
@@ -904,7 +987,7 @@ function helpSheet() {
 }
 function sampleQs() {
   return [
-    { type: 'drag', prompt: '解 $3x+5=11$', steps: ['3x+5=11', '3x = {{6}}', 'x = {{2}}'], extras: ['16', '3'], hint: '先把 5 移到右邊' },
+    { type: 'drag', level: 2, group: 'A1', prompt: '解 $3x+5=11$', steps: ['3x+5=11', '3x = {{6}}', 'x = {{2}}'], extras: ['16', '3'], hint: '先把 5 移到右邊' },
     { type: 'drag', prompt: '計算 $2^3\\times2^4$', steps: ['2^3\\times2^4', '= 2{{^7}}', '= {{128}}'], extras: ['12', '64'], hint: '同底數相乘，指數相加' },
     { type: 'mc', prompt: '計算 $(-3)\\times4$', options: ['$-12$', '$12$', '$-7$', '$1$'], answer: 0, hint: '異號相乘得負' },
     { type: 'hand', prompt: '計算 $\\frac{1}{2}+\\frac{1}{3}$', answer: '5/6', unordered: false, hint: '先通分' },
@@ -964,28 +1047,33 @@ function addOrReplace(title, qs, errs) {
     m.el.addEventListener('click', function (e) { var b = e.target.closest('[data-a]'); if (!b) return; m.close(); res(b.dataset.a); });
   });
 }
-function autoGenModal(cb) {
+function autoGenModal(cb, unitId) {
   var T = window.AutoGen ? AutoGen.templates : [];
-  var m = modal('<h2>自動出題</h2><p class="muted small">選一種題型樣板，系統會照數字範圍隨機出題，步驟、答案、干擾積木都會一起做好。不滿意可以按「重新產生」。</p>' +
-    '<label class="lbl">題型樣板</label><select class="input" id="ag-t">' + T.map(function (t) { return '<option value="' + t.id + '">' + esc(t.grade + '　' + t.name) + '</option>'; }).join('') + '</select>' +
-    '<div class="grid2"><div><label class="lbl" id="ag-ml">數字最大到</label><select class="input" id="ag-m"><option>5</option><option selected>9</option><option>20</option><option>50</option></select></div>' +
-    '<div><label class="lbl">題數（積木／選擇／手寫）</label><div class="row" style="flex-wrap:nowrap"><input class="input" id="ag-d" type="number" min="0" max="15" value="5"><input class="input" id="ag-c" type="number" min="0" max="15" value="5"><input class="input" id="ag-h" type="number" min="0" max="15" value="5"></div></div></div>' +
-    '<label class="lbl">預覽（前 3 題）</label><div class="preview" id="ag-pv"></div>' +
+  var def = T.some(function (t) { return t.id === unitId; }) ? unitId : (T[0] || {}).id;
+  var m = modal('<h2>自動出題</h2><p class="muted small">選一個單元樣板和難度，系統會隨機出題，步驟、答案、干擾積木都一起做好，三種題型輪流出。同一個樣板出的題目風格相同、數字不同，學生練習時會排在一起。不滿意可以按「重新產生」。</p>' +
+    '<label class="lbl">單元樣板</label><select class="input" id="ag-t">' + T.map(function (t) { return '<option value="' + t.id + '"' + (t.id === def ? ' selected' : '') + '>' + esc(t.grade + '　' + t.name) + '</option>'; }).join('') + '</select>' +
+    '<label class="lbl">每個難度出幾題</label><div class="row">' + ALL_LV.map(function (L) { return '<label class="chip lv' + L + '">' + LV_NAME[L] + '<input class="input" style="width:90px;min-height:44px" type="number" min="0" max="20" value="' + (L === 1 ? 5 : 0) + '" id="ag-n' + L + '"></label>'; }).join('') + '</div>' +
+    '<label class="lbl">預覽</label><div class="preview" id="ag-pv"></div>' +
     '<div class="row" style="margin-top:18px"><button class="btn" data-x>取消</button><button class="btn" id="ag-re">重新產生</button><span class="spacer"></span><button class="btn" id="ag-rep">取代全部題目</button><button class="btn primary" id="ag-add">加在後面</button></div>', { wide: true });
   var qs = [];
   function gen() {
-    var t = $('#ag-t', m.el).value, tp = T.filter(function (x) { return x.id === t; })[0];
-    $('#ag-ml', m.el).textContent = tp.opts;
-    var n = function (id) { return Math.max(0, Math.min(15, +$(id, m.el).value || 0)); };
-    qs = AutoGen.generate(t, +$('#ag-m', m.el).value, { drag: n('#ag-d'), mc: n('#ag-c'), hand: n('#ag-h') });
-    var pv = [qs.filter(function (q) { return q.type === 'drag'; })[0], qs.filter(function (q) { return q.type === 'mc'; })[0], qs.filter(function (q) { return q.type === 'hand'; })[0]].filter(Boolean);
-    $('#ag-pv', m.el).innerHTML = '共 ' + qs.length + ' 題<br>' + pv.map(function (q) { return '<div style="margin:8px 0"><span class="badge gray">' + TYPE_NAME[q.type] + '</span> ' + tex(q.prompt) + '　<span class="muted small">答案：</span>' + correctHtml(q) + '</div>'; }).join('');
+    var t = $('#ag-t', m.el).value;
+    qs = [];
+    ALL_LV.forEach(function (L) {
+      var n = Math.max(0, Math.min(20, +$('#ag-n' + L, m.el).value || 0));
+      if (n) qs = qs.concat(AutoGen.generate(t, L, n, null, { group: t + '-a' + L + '-' + Date.now().toString(36) }));
+    });
+    $('#ag-pv', m.el).innerHTML = '共 ' + qs.length + ' 題' + ALL_LV.map(function (L) {
+      var one = qs.filter(function (q) { return q.level === L; })[0];
+      return one ? '<div style="margin:8px 0"><span class="badge gray">' + LV_NAME[L] + '・' + TYPE_NAME[one.type] + '</span> ' + tex(one.prompt) + '　<span class="muted small">答案：</span>' + correctHtml(one) + '</div>' : '';
+    }).join('');
   }
-  ['#ag-t', '#ag-m', '#ag-d', '#ag-c', '#ag-h'].forEach(function (id) { $(id, m.el).onchange = gen; });
+  $$('#ag-t, [id^="ag-n"]', m.el).forEach(function (el) { el.onchange = gen; });
   $('#ag-re', m.el).onclick = gen;
   $('[data-x]', m.el).onclick = m.close;
-  $('#ag-add', m.el).onclick = function () { m.close(); cb(qs, 'add', T.filter(function (x) { return x.id === $('#ag-t', m.el).value; })[0]); };
-  $('#ag-rep', m.el).onclick = function () { m.close(); cb(qs, 'replace', T.filter(function (x) { return x.id === $('#ag-t', m.el).value; })[0]); };
+  var tp = function () { var id = $('#ag-t', m.el).value; return T.filter(function (x) { return x.id === id; })[0]; };
+  $('#ag-add', m.el).onclick = function () { if (!qs.length) return toast('請至少出 1 題'); m.close(); cb(qs, 'add', tp()); };
+  $('#ag-rep', m.el).onclick = function () { if (!qs.length) return toast('請至少出 1 題'); m.close(); cb(qs, 'replace', tp()); };
   gen();
 }
 
@@ -1000,7 +1088,7 @@ function insertAt(ta, s) {
   ta.dispatchEvent(new Event('input'));
 }
 function blankQ(type) {
-  var q = { id: uid('q'), type: type, prompt: '', hint: '', image: null };
+  var q = { id: uid('q'), type: type, prompt: '', hint: '', image: null, level: 0 };
   if (type === 'drag') { q.steps = ['', '']; q.extras = []; }
   if (type === 'mc') { q.options = ['', '', '', '']; q.answer = 0; }
   if (type === 'hand') { q.answer = ''; q.unordered = false; }
@@ -1055,12 +1143,16 @@ function pageEditor(page) {
     '<p class="muted small" style="margin-bottom:0">寫法說明：題目裡的數學式放在兩個 $ 中間，例如 $\\frac{1}{2}$。按工具列的按鈕可以直接插入。積木題每一行是一個步驟，{{6}} 代表一個空格、正確答案是 6。分數答案寫成 3/4，根號寫成 2√3，次方寫成 x^2。</p></div>' +
     '<div class="row" style="margin-top:16px"><button class="btn primary" id="eauto">自動出題</button><button class="btn" id="eimp">從檔案匯入</button><button class="btn" id="etpl">下載 Excel 範本</button><button class="btn" id="exls">匯出 Excel</button><button class="btn" id="ejson">匯出 JSON</button></div>' +
     '<p class="muted small">Excel 範本：一列一題，用 Excel 或 Google 試算表編輯後匯入。也可以把講義或考卷拍照傳給 Claude，請它轉成這個範本的格式。</p>' +
-    '<h2 style="margin:26px 0 12px">題目（' + E.questions.length + ' 題）</h2><div id="qlist"></div>' +
+    '<h2 style="margin:26px 0 12px">題目（' + E.questions.length + ' 題：' + ALL_LV.map(function (L) { return LV_NAME[L] + ' ' + E.questions.filter(function (q) { return (q.level || AutoGen.estimateLevel(q)) === L; }).length; }).join('、') + '）</h2>' +
+    '<div class="row" style="margin-bottom:12px"><button class="btn sm" id="esort">依難度重新排序</button><span class="muted small">學生做題時一定是由易到難，這個按鈕只是讓編輯頁好看好找。</span></div><div id="qlist"></div>' +
     '<div class="row" style="margin-top:10px"><button class="btn" data-add="drag">＋ 積木題</button><button class="btn" data-add="mc">＋ 選擇題</button><button class="btn" data-add="hand">＋ 手寫題</button></div>';
   page.innerHTML = html;
   var list = $('#qlist');
   function qHtml(q, i) {
-    var h = '<div class="qedit" data-qi="' + i + '"><div class="head"><b style="font-size:20px">第 ' + (i + 1) + ' 題</b><span class="badge green">' + TYPE_NAME[q.type] + '題</span><span class="spacer"></span>' +
+    var est = AutoGen.estimateLevel(q);
+    var h = '<div class="qedit" data-qi="' + i + '"><div class="head"><b style="font-size:20px">第 ' + (i + 1) + ' 題</b><span class="badge green">' + TYPE_NAME[q.type] + '題</span>' +
+      '<select class="input lvsel lv' + (q.level || est) + '" data-f="level"><option value="0"' + (!q.level ? ' selected' : '') + '>難度：自動（' + LV_NAME[est] + '）</option>' + ALL_LV.map(function (L) { return '<option value="' + L + '"' + (q.level === L ? ' selected' : '') + '>難度：' + LV_NAME[L] + '</option>'; }).join('') + '</select>' +
+      '<span class="spacer"></span>' +
       '<button class="btn sm" data-m="-1"' + (i ? '' : ' disabled') + '>↑</button><button class="btn sm" data-m="1"' + (i < E.questions.length - 1 ? '' : ' disabled') + '>↓</button><button class="btn sm danger" data-rm>刪除</button></div>' +
       '<label class="lbl">題目</label>' + toolbar(TB_PROMPT, 'prompt') + '<textarea class="input" data-f="prompt" rows="2">' + esc(q.prompt) + '</textarea><div class="preview" data-pv="prompt"></div>';
     if (q.type === 'drag') {
@@ -1120,6 +1212,7 @@ function pageEditor(page) {
         else if (f === 'extras') q.extras = inp.value.split('\n').map(function (x) { return x.trim(); }).filter(String);
         else if (f === 'unordered') q.unordered = inp.checked;
         else if (f === 'imode') q.image.mode = inp.value;
+        else if (f === 'level') { q.level = +inp.value || 0; inp.className = 'input lvsel lv' + (q.level || AutoGen.estimateLevel(q)); }
         else q[f] = inp.value;
         previews(box, q);
       };
@@ -1146,8 +1239,9 @@ function pageEditor(page) {
   drawList();
   $$('[data-add]').forEach(function (b) { b.onclick = function () { E.questions.push(blankQ(b.dataset.add)); drawList(); var all = $$('.qedit'); all[all.length - 1].scrollIntoView({ behavior: 'smooth' }); }; });
   $('#etitle').oninput = function () { E.unit.title = this.value; };
+  $('#esort').onclick = function () { E.questions.forEach(function (q) { if (!q.level) q.level = AutoGen.estimateLevel(q); }); E.questions = orderQs(E.questions); pageEditor(page); };
   function merge(qs, how) { E.questions = how === 'replace' ? qs : E.questions.concat(qs); pageEditor(page); toast('已加入 ' + qs.length + ' 題，記得按「儲存」'); }
-  $('#eauto').onclick = function () { autoGenModal(function (qs, how, tp) { if (!E.unit.title.trim()) E.unit.title = tp.name; merge(qs, how); }); };
+  $('#eauto').onclick = function () { autoGenModal(function (qs, how, tp) { if (!E.unit.title.trim()) E.unit.title = tp.name; merge(qs, how); }, E.unit.id); };
   $('#eimp').onclick = async function () {
     var f = await pickFile('.xlsx,.xls,.csv,.json'); if (!f) return;
     try {
@@ -1176,6 +1270,7 @@ function pageEditor(page) {
       if (q.type === 'drag') { q.steps = q.steps.map(function (s) { return s.trim(); }).filter(String); if (!M.blanksOf(q.steps).length) return toast(no + '步驟裡至少要有一個 {{答案}} 空格'); }
       if (q.type === 'mc' && q.options.some(function (o) { return !String(o).trim(); })) return toast(no + '四個選項都要填');
       if (q.type === 'hand' && !String(q.answer).trim()) return toast(no + '請填最後答案');
+      if (!q.level) q.level = AutoGen.estimateLevel(q);
     }
     var old = unitById(u.id);
     if (u.source === 'default' && !E.restored) u.modified = true;
@@ -1216,11 +1311,12 @@ function pageData(page) {
     '<div class="stat"><div class="muted">平均練習進度</div><div class="v">' + avgP + '%</div></div>' +
     '<div class="stat"><div class="muted">小考平均（最高分）</div><div class="v">' + avgB + '</div></div>' +
     '<div class="stat"><div class="muted">待批改</div><div class="v">' + pend + '</div></div></div>' +
-    '<div class="card"><table class="tbl"><tr><th>姓名</th><th>練習進度</th><th class="num">小考最高分</th><th class="num">考過</th><th class="num">待批改</th><th>狀態</th><th></th></tr>' +
+    '<div class="card"><table class="tbl"><tr><th>姓名</th><th>練習進度</th><th class="num">小考最高分</th><th class="num">考過</th><th class="num">待批改</th><th>各級正確率<br><span class="small">基礎／標準／挑戰</span></th><th>狀態</th><th></th></tr>' +
     rows.map(function (x) {
       var r = x.r, st = !r.any ? ['warn', '未開始'] : r.returned ? ['red', '待重寫'] : r.pct >= 100 ? ['green', '完成'] : ['gray', '練習中'];
       return '<tr><td><b>' + esc(x.s.name) + '</b></td><td><div class="row" style="flex-wrap:nowrap"><div class="bar" style="width:180px"><i style="width:' + r.pct + '%"></i></div>' + r.pct + '%</div></td>' +
         '<td class="num">' + (r.best === null ? '—' : r.best) + '</td><td class="num">' + r.quizCount + '</td><td class="num">' + r.pending + '</td>' +
+        '<td class="small">' + levelRates(x.s.name, u).join('／') + (levelSuggest(x.s.name) ? '<br><span class="badge warn">建議加上「' + LV_NAME[levelSuggest(x.s.name).to] + '」</span>' : '') + '</td>' +
         '<td><span class="badge ' + st[0] + '">' + st[1] + '</span></td><td>' + (r.any ? '<button class="btn sm" data-see="' + esc(x.s.name) + '">看作答</button>' : '') + '</td></tr>';
     }).join('') + '</table></div>';
   // 答錯最多的題
@@ -1236,7 +1332,7 @@ function pageData(page) {
     var q = qById(u, x.qid), rate = Math.round(x.s.w / x.s.n * 100);
     var common = Object.keys(x.s.ans).sort(function (a, b) { return x.s.ans[b] - x.s.ans[a]; })[0];
     return '<div class="item"><div><div class="score" style="color:var(--danger)">' + rate + '%</div><div class="muted small">' + x.s.w + '/' + x.s.n + ' 次錯</div></div>' +
-      '<div><span class="badge gray">' + TYPE_NAME[q.type] + '</span> ' + tex(q.prompt) + '<div class="muted small" style="margin-top:6px">正解：' + correctHtml(q) + '</div></div>' +
+      '<div><span class="badge gray">' + LV_NAME[levelOf(q)] + '・' + TYPE_NAME[q.type] + '</span> ' + tex(q.prompt) + '<div class="muted small" style="margin-top:6px">正解：' + correctHtml(q) + '</div></div>' +
       '<div><div class="muted small">最常見的錯誤答案</div>' + answerHtml(q.type, common) + '</div></div>';
   }).join('') : '<p class="muted">目前還沒有答錯的紀錄。</p>') + '</div>';
   page.innerHTML = html;
@@ -1401,9 +1497,12 @@ function pageSettings(page) {
       return seatCmp(x, y);
     });
     var nNew = list.filter(function (s) { return s.isNew; }).length;
+    var sugg = {}; list.forEach(function (s) { if (s.name && !s.isNew && S.T.students.some(function (x) { return x.name === s.name; })) { var g = levelSuggest(s.name); if (g && (s.levels || ALL_LV).indexOf(g.to) < 0) sugg[s.name] = g; } });
+    var nSug = Object.keys(sugg).length;
     var noPin = list.filter(function (s) { return !s.isNew && s.name && !s.pin; }).length;
     page.innerHTML = '<div class="page-h"><h1>設定</h1></div><div class="card"><div class="row"><h2 style="margin-right:auto">學生名單（' + list.length + ' 人）</h2><button class="btn" id="simport">批次匯入</button></div>' +
-      '<p class="muted">每位學生要有 4 位數密碼才能登入。勾選的題型會出現在他的練習和小考裡，至少要勾一種。學生登入畫面依座號排序。</p>' +
+      '<p class="muted">每位學生要有 4 位數密碼才能登入。勾選的題型和難度（基礎／標準／挑戰）會出現在他的練習和小考裡，各至少要勾一種。學生登入畫面依座號排序。</p>' +
+      (nSug ? '<div class="note">有 ' + nSug + ' 位學生在目前最高的難度最近答對八成以上，可以考慮讓他往上加一級（按「建議加上…」就會幫你勾好，記得再按「儲存名單」）。</div>' : '') +
       (nNew ? '<div class="note">有 ' + nNew + ' 位學生自己申請加入。確定是新學生：填座號和密碼後按「確認」。是同一個人：按「合併到…」。不認識：按「刪除」。</div>' : '') +
       (noPin ? '<div class="note">有 ' + noPin + ' 位學生還沒有密碼，他們目前無法登入。</div>' : '') +
       '<div id="sl">' +
@@ -1414,6 +1513,8 @@ function pageSettings(page) {
           '<input class="input" data-n="' + i + '" value="' + esc(s.name) + '" placeholder="學生姓名">' +
           '<input class="input pinin" data-pin="' + i + '" value="' + esc(s.pin) + '" placeholder="密碼" inputmode="numeric" maxlength="4">' +
           ALL_TYPES.map(function (t) { return '<label class="chip"><input type="checkbox" data-t="' + i + '" value="' + t + '"' + (s.types.indexOf(t) >= 0 ? ' checked' : '') + '>' + TYPE_NAME[t] + '</label>'; }).join('') +
+          '<span class="lvset">' + ALL_LV.map(function (L) { return '<label class="chip lv' + L + '"><input type="checkbox" data-lv="' + i + '" value="' + L + '"' + ((s.levels || ALL_LV).indexOf(L) >= 0 ? ' checked' : '') + '>' + LV_NAME[L] + '</label>'; }).join('') + '</span>' +
+          (sugg[s.name] ? '<button class="btn sm sel" data-up="' + i + '" title="最近 ' + sugg[s.name].n + ' 題「' + LV_NAME[sugg[s.name].from] + '」答對 ' + sugg[s.name].rate + '%">建議加上「' + LV_NAME[sugg[s.name].to] + '」</button>' : '') +
           (s.isNew ? '<button class="btn sm primary" data-ok="' + i + '">確認</button><button class="btn sm" data-merge="' + i + '">合併到…</button>' : '') +
           '<button class="btn sm danger" data-del="' + i + '">刪除</button></div>';
       }).join('') + '</div><div class="row" style="margin-top:12px"><button class="btn" id="sadd">＋ 新增學生</button><span class="spacer"></span><button class="btn primary" id="ssave">儲存名單</button></div></div>' +
@@ -1428,6 +1529,17 @@ function pageSettings(page) {
         if (!ts.length) { c.checked = true; return toast('至少要勾一種題型'); }
         s.types = ts;
       };
+    });
+    $$('[data-lv]').forEach(function (c) {
+      c.onchange = function () {
+        var s = list[+c.dataset.lv];
+        var ls = $$('[data-lv="' + c.dataset.lv + '"]').filter(function (x) { return x.checked; }).map(function (x) { return +x.value; });
+        if (!ls.length) { c.checked = true; return toast('至少要勾一種難度'); }
+        s.levels = ls;
+      };
+    });
+    $$('[data-up]').forEach(function (b) {
+      b.onclick = function () { var s = list[+b.dataset.up], g = sugg[s.name]; s.levels = (s.levels || []).concat([g.to]).sort(); draw(); toast('已勾上「' + LV_NAME[g.to] + '」，記得按「儲存名單」'); };
     });
     $$('[data-ok]').forEach(function (b) {
       b.onclick = function () {
@@ -1463,7 +1575,7 @@ function pageSettings(page) {
         } catch (e) { errBox(e); b.disabled = false; }
       };
     });
-    $('#sadd').onclick = function () { list.push({ name: '', seat: '', pin: '', types: ALL_TYPES.slice(), isNew: false }); draw(); var e = $('[data-n="' + (list.length - 1) + '"]'); if (e) e.focus(); };
+    $('#sadd').onclick = function () { list.push({ name: '', seat: '', pin: '', types: ALL_TYPES.slice(), levels: ALL_LV.slice(), isNew: false }); draw(); var e = $('[data-n="' + (list.length - 1) + '"]'); if (e) e.focus(); };
     $('#ssave').onclick = function () { saveList(); };
     $('#simport').onclick = function () {
       var m = modal('<h2>批次匯入學生</h2><p class="muted">一行一位學生，依序是「座號、姓名、密碼」。可以直接從 Excel 選三欄複製貼上。已經在名單上的名字，會更新他的座號和密碼。</p>' +
@@ -1484,7 +1596,7 @@ function pageSettings(page) {
           if (pin && !/^\d{4}$/.test(pin)) { errs.push('第 ' + (k + 1) + ' 行：密碼要是 4 位數字'); pin = ''; }
           var ex = list.filter(function (s) { return s.name === name; })[0];
           if (ex) { if (seat) ex.seat = seat; if (pin) ex.pin = pin; ex.isNew = false; upd++; }
-          else { list.push({ name: name, seat: seat, pin: pin, types: ALL_TYPES.slice(), isNew: false }); add++; }
+          else { list.push({ name: name, seat: seat, pin: pin, types: ALL_TYPES.slice(), levels: ALL_LV.slice(), isNew: false }); add++; }
         });
         if (!add && !upd) return toast('沒有讀到名字');
         this.disabled = true;

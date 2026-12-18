@@ -88,7 +88,7 @@
   }
 
   // 手寫題鍵盤：數字 + 負號 + 答案裡用到的符號
-  var EXTRA_KEYS = ['.', '/', ',', '√', '^', 'x', 'y', '+', '(', ')', '±', 'π'];
+  var EXTRA_KEYS = ['.', '/', ',', ':', '√', '^', 'x', 'y', '+', '(', ')', '±', 'π'];
   function keysFor(answer) {
     var a = String(answer || '');
     return EXTRA_KEYS.filter(function (k) { return a.indexOf(k) >= 0; });
